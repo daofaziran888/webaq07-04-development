@@ -15,9 +15,14 @@ export type CrossModuleLink = {
 /** T1: 题目编辑关联选项编排和答案设置，答案必须匹配选项 */
 export type AnswerOptionMatch = {
   questionId: string
+  paperNumber: string
+  edition: string
   answerValue: string
   matchedOption: boolean
   availableOptions: string[]
+  /** 同号题在别的试卷/印次里出现同名选项时只作旁证，不参与判定。 */
+  otherScopeHomonyms: { paperNumber: string; edition: string; option: string }[]
+  reason?: string
 }
 
 /** T2: 审校意见针对题目提出修改，触发修改痕迹记录 */
@@ -164,27 +169,66 @@ export type ComplianceRule = {
 // ============================================================
 
 /**
- * T1: 答案必须匹配选项 (question → option → answer)
+ * T1: 答案必须匹配本卷本版的有效选项 (question → option → answer)
  * support_evidence:
  *   question: frontend/src/domain/question.ts:4
  *   option:   frontend/src/domain/option.ts:8
  *   answer:   frontend/src/domain/answer.ts:7
+ *
+ * 只认「同卷 + 同印次 + 已核准且未撤回」的选项。其他试卷/印次的同号题
+ * 即使有同名选项，也只能列旁证，不能判定本题有效。
  */
 export function checkAnswerOptionMatch(
   questionNumber: string,
   answerValue: string,
+  scope: { paperNumber?: string; edition?: string } = {},
 ): AnswerOptionMatch {
   const data = allRows()
-  const options = (data['option'] ?? []).filter(
-    (row) => String(row['题目编号']) === questionNumber,
+  const paperNumber = scope.paperNumber ?? ''
+  const edition = scope.edition ?? ''
+
+  const inScope = (row: EntryRow) =>
+    String(row['题目编号']) === questionNumber
+    && (!paperNumber || String(row['试卷编号'] ?? '') === paperNumber)
+    && (!edition || String(row['印次'] ?? '') === edition)
+
+  const scopedOptions = (data['option'] ?? []).filter(inScope)
+  const effective = scopedOptions.filter(
+    (row) => row.status === '已核准' && !row['撤回时间'],
   )
-  const availableOptions = options.map((row) => String(row['选项内容'] ?? ''))
+  const availableOptions = effective.map((row) => String(row['选项内容'] ?? ''))
+
+  const otherScopeHomonyms = (data['option'] ?? [])
+    .filter(
+      (row) =>
+        String(row['题目编号']) === questionNumber
+        && String(row['选项内容'] ?? '') === answerValue
+        && !inScope(row),
+    )
+    .map((row) => ({
+      paperNumber: String(row['试卷编号'] ?? ''),
+      edition: String(row['印次'] ?? ''),
+      option: String(row['选项内容'] ?? ''),
+    }))
+
+  const matchedOption = effective.some((row) => String(row['选项内容'] ?? '') === answerValue)
+  const revoked = scopedOptions.some(
+    (row) => String(row['选项内容'] ?? '') === answerValue && row.status !== '已核准',
+  )
 
   return {
     questionId: questionNumber,
+    paperNumber,
+    edition,
     answerValue,
-    matchedOption: availableOptions.includes(answerValue),
+    matchedOption,
     availableOptions,
+    otherScopeHomonyms,
+    reason: matchedOption
+      ? undefined
+      : revoked
+        ? `本卷${edition || ''}的「${answerValue}」已撤回，不能用于判定本题`
+        : '本卷本版没有该有效选项',
   }
 }
 
@@ -660,12 +704,15 @@ export const COMPLIANCE_RULES: ComplianceRule[] = [
   },
   {
     ruleName: '答案选项匹配',
-    description: '答案必须与已编排的选项内容一致',
+    description: '答案必须与本卷本版的有效选项一致，撤回项和其他考场的同名项不计入',
     check: (rows: Record<string, EntryRow[]>) => {
       const answers = (rows['answer'] ?? []).filter((r) => r.status === '已核准')
       return answers.every((a) => {
         const qid = String(a['题目编号'] ?? '')
-        return checkAnswerOptionMatch(qid, String(a['正确答案'] ?? '')).matchedOption
+        return checkAnswerOptionMatch(qid, String(a['正确答案'] ?? ''), {
+          paperNumber: String(a['试卷编号'] ?? '') || undefined,
+          edition: String(a['印次'] ?? '') || undefined,
+        }).matchedOption
       })
     },
   },
